@@ -86,6 +86,51 @@
         "command": "yttLanguageSupport.validateCurrentFile",
         "title": "YTT: Validate Current File",
         "category": "YTT"
+      },
+      {
+        "command": "yttLanguageSupport.selectFoldRegion",
+        "title": "Select Fold Region",
+        "category": "YTT"
+      },
+      {
+        "command": "yttLanguageSupport.unfoldAndSelect",
+        "title": "Unfold and Select Region",
+        "category": "YTT"
+      },
+      {
+        "command": "yttLanguageSupport.goToRegionStart",
+        "title": "Go to Region Start",
+        "category": "YTT"
+      },
+      {
+        "command": "yttLanguageSupport.goToRegionEnd",
+        "title": "Go to Region End",
+        "category": "YTT"
+      },
+      {
+        "command": "yttLanguageSupport.goToNextBranch",
+        "title": "Go to Next #@ Branch",
+        "category": "YTT"
+      },
+      {
+        "command": "yttLanguageSupport.goToPreviousBranch",
+        "title": "Go to Previous #@ Branch",
+        "category": "YTT"
+      },
+      {
+        "command": "yttLanguageSupport.foldBranches",
+        "title": "Fold #@ Branches",
+        "category": "YTT"
+      },
+      {
+        "command": "yttLanguageSupport.selectLines",
+        "title": "Select Lines",
+        "category": "YTT"
+      },
+      {
+        "command": "yttLanguageSupport.revealLine",
+        "title": "Reveal Line",
+        "category": "YTT"
       }
     ],
     "configuration": {
@@ -149,9 +194,146 @@
           "default": [],
           "scope": "resource",
           "markdownDescription": "Extra arguments appended to the ytt command line, for example `[\"--data-value\", \"env=dev\"]`."
+        },
+        "yttLanguageSupport.folding.highlightOnUnfold": {
+          "type": "string",
+          "enum": [
+            "flash",
+            "off"
+          ],
+          "enumDescriptions": [
+            "Briefly highlight the lines a fold reveals and label where the region ends.",
+            "No highlight."
+          ],
+          "default": "flash",
+          "description": "Highlight the lines revealed when a region is unfolded. Works in any YAML file."
+        },
+        "yttLanguageSupport.folding.flashDuration": {
+          "type": "number",
+          "default": 1500,
+          "minimum": 100,
+          "maximum": 10000,
+          "description": "How long, in milliseconds, the unfold highlight stays. It also clears when you edit, fold, or move the cursor out of the region."
+        },
+        "yttLanguageSupport.folding.activeScope": {
+          "type": "string",
+          "enum": [
+            "control",
+            "innermost",
+            "off"
+          ],
+          "enumDescriptions": [
+            "Mark the #@ if/elif/else/for/def branch that contains the cursor.",
+            "Mark the innermost fold region (YAML key or #@ branch) that contains the cursor.",
+            "No scope bar."
+          ],
+          "default": "control",
+          "description": "Show a bar next to the block that contains the cursor, in ytt templates."
+        },
+        "yttLanguageSupport.folding.regionSummary": {
+          "type": "string",
+          "enum": [
+            "cursor",
+            "always",
+            "off"
+          ],
+          "enumDescriptions": [
+            "On the header of the branch that contains the cursor, and on folded #@ headers.",
+            "On every #@ branch header.",
+            "No summaries."
+          ],
+          "default": "cursor",
+          "description": "Show a short summary (size, last line, next branch) after #@ block headers, in ytt templates."
+        },
+        "yttLanguageSupport.folding.hover": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show the block structure when hovering over #@ if/elif/else/for/def/end lines."
         }
       }
-    }
+    },
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "yttLanguageSupport.selectLines",
+          "when": "false"
+        },
+        {
+          "command": "yttLanguageSupport.revealLine",
+          "when": "false"
+        },
+        {
+          "command": "yttLanguageSupport.selectFoldRegion",
+          "when": "editorLangId == ytt || editorLangId == yaml"
+        },
+        {
+          "command": "yttLanguageSupport.unfoldAndSelect",
+          "when": "editorLangId == ytt || editorLangId == yaml"
+        },
+        {
+          "command": "yttLanguageSupport.goToRegionStart",
+          "when": "editorLangId == ytt || editorLangId == yaml"
+        },
+        {
+          "command": "yttLanguageSupport.goToRegionEnd",
+          "when": "editorLangId == ytt || editorLangId == yaml"
+        },
+        {
+          "command": "yttLanguageSupport.goToNextBranch",
+          "when": "editorLangId == ytt || editorLangId == yaml"
+        },
+        {
+          "command": "yttLanguageSupport.goToPreviousBranch",
+          "when": "editorLangId == ytt || editorLangId == yaml"
+        },
+        {
+          "command": "yttLanguageSupport.foldBranches",
+          "when": "editorLangId == ytt || editorLangId == yaml"
+        }
+      ]
+    },
+    "colors": [
+      {
+        "id": "ytt.unfoldedRegionBackground",
+        "description": "Background of the lines a fold just revealed (fades after yttLanguageSupport.folding.flashDuration).",
+        "defaults": {
+          "dark": "#3794FF1F",
+          "light": "#0066BF14",
+          "highContrast": "#3794FF33",
+          "highContrastLight": "#0066BF26"
+        }
+      },
+      {
+        "id": "ytt.unfoldedRegionBorder",
+        "description": "Left bar and overview ruler mark for the lines a fold just revealed.",
+        "defaults": {
+          "dark": "#3794FFCC",
+          "light": "#0066BFCC",
+          "highContrast": "#3794FF",
+          "highContrastLight": "#0066BF"
+        }
+      },
+      {
+        "id": "ytt.activeScopeBorder",
+        "description": "Left bar marking the #@ block (or fold region) that contains the cursor.",
+        "defaults": {
+          "dark": "#C586C099",
+          "light": "#AF00DB80",
+          "highContrast": "#C586C0",
+          "highContrastLight": "#AF00DB"
+        }
+      },
+      {
+        "id": "ytt.regionSummaryForeground",
+        "description": "Text of region summaries and the end-of-region label.",
+        "defaults": {
+          "dark": "#8B949E",
+          "light": "#6E7781",
+          "highContrast": "#FFFFFF",
+          "highContrastLight": "#000000"
+        }
+      }
+    ]
   },
   "activationEvents": [
     "onLanguage:yaml",

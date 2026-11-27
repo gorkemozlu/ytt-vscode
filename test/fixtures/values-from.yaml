@@ -1,0 +1,34 @@
+#@ load("@ytt:data", "data")
+#@ for s in data.values.shards:
+---
+kind: App
+spec:
+  template:
+  - helmTemplate:
+      namespace: #@ s.namespace
+      valuesFrom:
+      - secretRef:
+          name: #@ "base-{}".format(s.name)
+      #@ if(hasattr(data.values, "platform")):
+      #@ if(data.values.platform == "a"):
+      - secretRef:
+          name: #@ "a-{}".format(s.name)
+      #@ end
+      #@ if(data.values.platform == "b"):
+      - secretRef:
+          name: #@ "b-{}".format(s.name)
+      #@ end
+      #@ end
+      #@ if(hasattr(s, "extra")):
+      - secretRef:
+          name: #@ "extra-{}".format(s.name)
+      #@ end
+  settings:
+    #@ if data.values.debug:
+    logLevel: debug
+    #@ else:
+    logLevel:
+      level: info
+      format: json
+    #@ end
+#@ end

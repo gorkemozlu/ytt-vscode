@@ -15,6 +15,7 @@ const FIXTURES = path.join(REPO_ROOT, 'test', 'fixtures');
 const SETTLE_MS = WITH_REDHAT ? 2500 : 700;
 
 let api;
+let redHatActiveBeforeYaml;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -140,6 +141,11 @@ suiteSetup(async () => {
     assert.ok(extension, `${EXTENSION_ID} is not installed`);
     api = (await extension.activate())._internal;
     assert.ok(api, 'extension did not return its internal API');
+    if (WITH_REDHAT) {
+        // No YAML file is open yet, so nothing but this extension could start it.
+        await sleep(1500);
+        redHatActiveBeforeYaml = vscode.extensions.getExtension(REDHAT_ID).isActive;
+    }
 
     if (WITH_REDHAT) {
         const redhat = vscode.extensions.getExtension(REDHAT_ID);
@@ -173,6 +179,13 @@ suite('Environment', () => {
 
     test('Red Hat YAML is present only in the Red Hat run', () => {
         assert.strictEqual(Boolean(vscode.extensions.getExtension(REDHAT_ID)), WITH_REDHAT);
+    });
+
+    test('this extension does not start Red Hat YAML', function () {
+        if (!WITH_REDHAT) {
+            this.skip();
+        }
+        assert.strictEqual(redHatActiveBeforeYaml, false, 'Red Hat YAML was active before any YAML file was opened');
     });
 });
 
@@ -249,7 +262,7 @@ suite('Folding (computed ranges)', () => {
         assert.ok(hasRange(ranges, ifLine, elifLine - 1), 'if branch');
         assert.ok(hasRange(ranges, elifLine, elseLine - 1), 'elif branch');
         assert.ok(hasRange(ranges, elseLine, innerEnd - 1), 'else branch');
-        assert.ok(hasRange(ranges, stringData, innerEnd - 1), 'stringData ends on its last content line');
+        assert.ok(hasRange(ranges, stringData, innerEnd), 'stringData ends with a #@ block, so it folds through its #@ end');
 
         // YAML keys inside a branch must not run into the next branch line.
         const firstOperator = lineOf(document, 'operator:', 1);
@@ -276,12 +289,61 @@ suite('Folding (computed ranges)', () => {
         const items = lineOf(document, 'items:');
         const forEnd = lineOf(document, '#@ for/end x in data.values.items:');
 
-        assert.ok(hasRange(ranges, containers, endLine - 1), 'containers: folds its compact list');
+        assert.ok(hasRange(ranges, containers, endLine), 'containers: folds its compact list, through the #@ end of the #@ for inside it');
         assert.ok(hasRange(ranges, forLine, endLine - 1), '#@ for folds its body');
-        assert.ok(hasRange(ranges, item, endLine - 1), 'list item folds');
+        assert.ok(!ranges.some(([start]) => start === item), 'the only item in the #@ for body leaves the fold to the #@ for');
         assert.ok(hasRange(ranges, env, endLine - 1), 'env: folds its compact list');
         assert.ok(hasRange(ranges, items, document.lineCount - 2) || hasRange(ranges, items, document.lineCount - 1), 'items: folds');
         assert.ok(ranges.some(([start]) => start === forEnd), '#@ for/end folds its node');
+    });
+
+    test('#@ blocks between list items fold, and a branch owns the fold of its only node', async () => {
+        const document = await openFixture('values-from.yaml', { show: false });
+        const ranges = rangesOf(document);
+        assertProperlyNested(ranges, 'values-from.yaml');
+        const platform = lineOf(document, '#@ if(hasattr(data.values, "platform")):');
+        const a = lineOf(document, '#@ if(data.values.platform == "a"):');
+        const b = lineOf(document, '#@ if(data.values.platform == "b"):');
+        const extra = lineOf(document, '#@ if(hasattr(s, "extra")):');
+        const elseLine = lineOf(document, '#@ else:');
+        assert.ok(hasRange(ranges, platform, lineOf(document, '#@ end', 3) - 1), 'outer #@ if');
+        assert.ok(hasRange(ranges, a, a + 2), '#@ if a');
+        assert.ok(hasRange(ranges, b, b + 2), '#@ if b');
+        assert.ok(hasRange(ranges, extra, extra + 2), '#@ if extra');
+        assert.ok(hasRange(ranges, elseLine, elseLine + 3), '#@ else');
+        assert.ok(hasRange(ranges, lineOf(document, '- secretRef:'), lineOf(document, '- secretRef:') + 1), 'an item outside #@ blocks keeps its fold');
+        for (const line of [a + 1, b + 1, extra + 1, elseLine + 1]) {
+            assert.ok(!ranges.some(([start]) => start === line), `no second fold on line ${line}: ${document.lineAt(line).text.trim()}`);
+        }
+    });
+
+    test('a YAML fold that hides a #@ block also hides its #@ end', async () => {
+        const document = await openFixture('values-from.yaml', { show: false });
+        const ranges = rangesOf(document);
+        assertProperlyNested(ranges, 'values-from.yaml');
+        const extraEnd = lineOf(document, '#@ end', 4);
+        for (const key of ['template:', '- helmTemplate:', 'valuesFrom:']) {
+            assert.ok(hasRange(ranges, lineOf(document, key), extraEnd), `${key} folds through the #@ end on line ${extraEnd}`);
+        }
+        assert.ok(hasRange(ranges, lineOf(document, 'settings:'), lineOf(document, '#@ end', 5)), 'settings: folds through its #@ else block end');
+        assert.ok(hasRange(ranges, lineOf(document, '- secretRef:'), lineOf(document, '- secretRef:') + 1), 'a key with no #@ block inside stays as it was');
+
+        // Two #@ end lines in a row: only the one whose block opened inside the item.
+        const nested = await vscode.workspace.openTextDocument({
+            language: 'yaml',
+            content: '#@ if data.values.a:\nitems:\n- name: x\n  #@ if data.values.b:\n  extra: 1\n  #@ end\n#@ end\nother: 1\n'
+        });
+        const nestedRanges = rangesOf(nested);
+        assertProperlyNested(nestedRanges, 'two closers');
+        assert.ok(hasRange(nestedRanges, 2, 5), `the item takes the inner #@ end only: ${JSON.stringify(nestedRanges)}`);
+        assert.ok(!nestedRanges.some(([, end]) => end === 6), 'no fold hides the outer #@ end, whose #@ if stays visible');
+
+        // #! comments and blank lines before the #@ end do not stop it.
+        const commented = await vscode.workspace.openTextDocument({
+            language: 'yaml',
+            content: 'key:\n  #@ if data.values.x:\n  a: 1\n  #! note\n\n  #@ end\nother: 1\n'
+        });
+        assert.ok(hasRange(rangesOf(commented), 0, 5), `through comments: ${JSON.stringify(rangesOf(commented))}`);
     });
 
     test('a nested apiVersion is not treated as a document start', async () => {
@@ -444,6 +506,668 @@ suite('Folding in the editor', () => {
         await vscode.commands.executeCommand('editor.unfoldAll');
         await sleep(250);
         assert.strictEqual(hiddenLines(editor).length, 0);
+    });
+});
+
+suite('Folding next to other YAML folding providers', () => {
+    // Red Hat YAML sees `#@` lines as comments and folds a list item through
+    // the `#@` lines after it. These checks run with and without it.
+    const foldHides = async (editor, line) => {
+        const hidden = await foldAt(editor, line);
+        return hidden.length ? [hidden[0], hidden[hidden.length - 1]] : [];
+    };
+
+    test('VS Code shows the #@ folds, and folding never hides a #@ end', async () => {
+        const { document, editor } = await showForFolding('values-from.yaml');
+        const a = lineOf(document, '#@ if(data.values.platform == "a"):');
+        const platform = lineOf(document, '#@ if(hasattr(data.values, "platform")):');
+        const template = lineOf(document, 'template:');
+        const firstItem = lineOf(document, '- secretRef:');
+        const elseLine = lineOf(document, '#@ else:');
+
+        assert.deepStrictEqual(await foldHides(editor, a), [a + 1, a + 2], '#@ if a folds its branch');
+        assert.deepStrictEqual(await foldHides(editor, platform), [platform + 1, lineOf(document, '#@ end', 3) - 1], 'outer #@ if');
+        assert.deepStrictEqual(await foldHides(editor, a + 1), [a + 1, a + 2], 'the item folds as its #@ branch, keeping #@ if visible');
+        assert.deepStrictEqual(await foldHides(editor, firstItem), [firstItem + 1, firstItem + 1], 'an item before #@ lines stops before them');
+        assert.deepStrictEqual(await foldHides(editor, template), [template + 1, lineOf(document, '#@ end', 4)],
+            'template: folds through the #@ end of the block its last item sits in');
+
+        const helmTemplate = lineOf(document, '- helmTemplate:');
+        assert.deepStrictEqual(await foldHides(editor, helmTemplate), [helmTemplate + 1, lineOf(document, '#@ end', 4)],
+            'folding - helmTemplate: leaves no orphaned #@ end');
+
+        const ends = [];
+        for (let line = 0; line < document.lineCount; line++) {
+            if (document.lineAt(line).text.trim() === '#@ end') {
+                ends.push(line);
+            }
+        }
+        for (const line of [firstItem, a + 1, elseLine + 1]) {
+            await foldAt(editor, line);
+            const hidden = new Set(hiddenLines(editor));
+            assert.ok(!ends.some((end) => hidden.has(end)), `folding line ${line} hides a #@ end`);
+            assert.ok(!hidden.has(elseLine), `folding line ${line} hides #@ else`);
+        }
+    });
+
+    test('the #@ folds come back after the YAML language server restarts', async function () {
+        if (!WITH_REDHAT) {
+            this.skip();
+        }
+        this.timeout(60000);
+        const { document, editor } = await showForFolding('values-from.yaml');
+        const a = lineOf(document, '#@ if(data.values.platform == "a"):');
+        assert.deepStrictEqual(await foldHides(editor, a), [a + 1, a + 2]);
+
+        // Only the language server started by this test window's extension host.
+        const servers = () => {
+            try {
+                return childProcess.execSync(`pgrep -P ${process.pid} -f languageserver`).toString().trim().split('\n').filter(Boolean).map(Number);
+            } catch {
+                return [];
+            }
+        };
+        const before = servers();
+        assert.ok(before.length, 'no Red Hat YAML language server found');
+        const registrations = api.foldingRegistrations.count;
+        before.forEach((pid) => process.kill(pid));
+
+        let result = [];
+        for (let waited = 0; waited < 30000; waited += 1000) {
+            await sleep(1000);
+            if (api.foldingRegistrations.count > registrations && servers().length) {
+                await sleep(500);
+                result = await foldHides(editor, a);
+                if (result.length && result[0] === a + 1 && result[1] === a + 2) {
+                    break;
+                }
+            }
+        }
+        assert.deepStrictEqual(result, [a + 1, a + 2], `registrations ${registrations} -> ${api.foldingRegistrations.count}`);
+    });
+});
+
+suite('Regions (pure helpers)', () => {
+    const r = (start, end) => ({ start, end });
+
+    test('finds folded gaps between visible ranges', () => {
+        assert.deepStrictEqual(api.regions.hiddenGaps([r(0, 5), r(9, 20), r(21, 30)]), [{ header: 5, end: 8 }]);
+    });
+
+    test('scrolling a fold out of view is not an unfold', () => {
+        const { unfolded } = api.regions.diffGaps([{ header: 5, end: 8 }], [], [r(20, 60)]);
+        assert.deepStrictEqual(unfolded, []);
+    });
+
+    test('children that stay folded are not reported as new folds', () => {
+        const { unfolded, folded } = api.regions.diffGaps([{ header: 2, end: 20 }], [{ header: 5, end: 8 }], [r(0, 5), r(9, 40)]);
+        assert.deepStrictEqual(unfolded, [{ header: 2, end: 20 }]);
+        assert.deepStrictEqual(folded, []);
+    });
+
+    test('region lookup, parents and selection spans', () => {
+        const ranges = [r(0, 20), r(2, 10), r(4, 6), r(12, 18)];
+        assert.deepStrictEqual(api.regions.regionAt(ranges, 4), r(4, 6));
+        assert.deepStrictEqual(api.regions.regionAt(ranges, 5), r(4, 6));
+        assert.deepStrictEqual(api.regions.regionAt(ranges, 11), r(0, 20));
+        assert.deepStrictEqual(api.regions.parentOf(ranges, ranges[2]), r(2, 10));
+        const chains = [{ kind: 'if', branches: [{ keyword: 'if', line: 2 }, { keyword: 'else', line: 12 }], end: 19 }];
+        const byStart = new Map(ranges.map((range) => [range.start, range]));
+        assert.deepStrictEqual(api.regions.selectionSpans(ranges, chains, byStart, 5), [r(4, 6), r(2, 10), r(2, 19), r(0, 20)]);
+    });
+
+    test('labels keep a # inside quotes', () => {
+        const { headerLabel } = api.regions;
+        assert.strictEqual(headerLabel(['url: "http://x #frag" # note'], 0), 'url: "http://x #frag"');
+        assert.strictEqual(headerLabel(['metadata:  # the meta'], 0), 'metadata:');
+        assert.strictEqual(headerLabel(['name: #@ data.values.name'], 0), 'name:');
+    });
+
+    test('summaries do not repeat the end line', () => {
+        const chain = { kind: 'if', branches: [{ keyword: 'if', line: 1 }], end: 29 };
+        assert.strictEqual(api.regions.summaryText({ start: 1, end: 29 }, chain, 0, false), '▾ 28 lines → L30');
+        const inner = { kind: 'if', branches: [{ keyword: 'if', line: 10 }, { keyword: 'else', line: 24 }], end: 28 };
+        assert.strictEqual(api.regions.summaryText({ start: 10, end: 16 }, inner, 0, false), '▾ 6 lines → L17 · else L25');
+        assert.strictEqual(api.regions.summaryText({ start: 24, end: 27 }, inner, 1, false), '▾ 3 lines → L28 · end L29');
+        assert.strictEqual(api.regions.summaryText({ start: 24, end: 27 }, inner, 1, true), '⋯ 3 hidden lines · L26–L28');
+    });
+});
+
+suite('Regions in the editor', () => {
+    const configuration = () => vscode.workspace.getConfiguration('yttLanguageSupport');
+    const KEYS = ['folding.highlightOnUnfold', 'folding.flashDuration', 'folding.activeScope', 'folding.regionSummary', 'folding.hover'];
+    const reset = async () => {
+        for (const key of KEYS) {
+            await configuration().update(key, undefined, vscode.ConfigurationTarget.Global);
+        }
+    };
+    const set = (key, value) => configuration().update(key, value, vscode.ConfigurationTarget.Global);
+    const inspect = (editor) => api.regions.inspect(editor);
+    const STEP_MS = 300;
+
+    setup(async () => {
+        await reset();
+        // Long enough that flashes never expire in the middle of a check.
+        await set('folding.flashDuration', 10000);
+    });
+    suiteTeardown(reset);
+    teardown(async () => {
+        while (vscode.window.activeTextEditor && vscode.window.activeTextEditor.document.isUntitled) {
+            await vscode.commands.executeCommand('workbench.action.revertAndCloseActiveEditor');
+        }
+    });
+
+    const unfoldAt = async (line) => {
+        await vscode.commands.executeCommand('editor.unfold', { levels: 1, selectionLines: [line] });
+        await sleep(STEP_MS);
+    };
+    const foldOnly = async (line) => {
+        await vscode.commands.executeCommand('editor.fold', { levels: 1, direction: 'down', selectionLines: [line] });
+        await sleep(STEP_MS);
+    };
+    const putCursor = async (editor, line, character = 0) => {
+        editor.selection = new vscode.Selection(line, character, line, character);
+        await sleep(STEP_MS);
+    };
+
+    async function showUntitled(content) {
+        const document = await vscode.workspace.openTextDocument({ language: 'yaml', content });
+        const editor = await vscode.window.showTextDocument(document, { preview: false });
+        await sleep(SETTLE_MS);
+        return { document, editor };
+    }
+
+    const EDIT_SETTLE_MS = 1100;
+    const bigBlock = (keys) => {
+        const body = Array.from({ length: keys }, (_, index) => `  key${index}: ${index}`).join('\n');
+        return `#@ if data.values.big:\nbig:\n${body}\n#@ end\nafter: 1\n`;
+    };
+
+    const manyBlocks = (count) => Array.from({ length: count }, (_, index) =>
+        `#@ if data.values.item${index}:\nitem${index}:\n  name: a\n  value: b\n#@ end`).join('\n') + '\n';
+
+    test('unfolding flashes exactly the revealed lines and labels the end', async () => {
+        const { document, editor } = await showForFolding('branches.yaml');
+        const elseLine = lineOf(document, '#@ else:');
+        const innerEnd = lineOf(document, '#@ end', 1);
+        await foldAt(editor, elseLine);
+        await sleep(STEP_MS);
+        assert.deepStrictEqual(inspect(editor).flashes, [], 'folding must not flash');
+
+        await unfoldAt(elseLine);
+        const [flash, ...rest] = inspect(editor).flashes;
+        assert.deepStrictEqual(rest, []);
+        assert.strictEqual(flash.header, elseLine);
+        assert.strictEqual(flash.end, innerEnd - 1);
+        assert.strictEqual(flash.labelLine, innerEnd - 1);
+        assert.strictEqual(flash.text, `◀ end of #@ else · 3 lines, L${elseLine + 2}–L${innerEnd}`);
+    });
+
+    test('the flash fades after the configured duration', async () => {
+        await set('folding.flashDuration', 1200);
+        const { document, editor } = await showForFolding('branches.yaml');
+        const elseLine = lineOf(document, '#@ else:');
+        await foldAt(editor, elseLine);
+        await unfoldAt(elseLine);
+        assert.strictEqual(inspect(editor).flashes.length, 1);
+        await sleep(1500);
+        assert.deepStrictEqual(inspect(editor).flashes, []);
+    });
+
+    test('unfolding a parent keeps folded children out of the flash label', async () => {
+        const { document, editor } = await showForFolding('branches.yaml');
+        const outerIf = lineOf(document, '#@ if data.values.version in ["1.0", "1.1"]:');
+        const elseLine = lineOf(document, '#@ else:');
+        const outerEnd = lineOf(document, '#@ end', 2);
+        await vscode.commands.executeCommand('editor.unfoldAll');
+        await sleep(100);
+        await foldOnly(elseLine);
+        await foldOnly(outerIf);
+        await unfoldAt(outerIf);
+        assert.ok(hiddenLines(editor).length > 0, 'the #@ else branch should still be folded');
+        const flashes = inspect(editor).flashes;
+        assert.strictEqual(flashes.length, 1, JSON.stringify(flashes));
+        assert.strictEqual(flashes[0].header, outerIf);
+        assert.strictEqual(flashes[0].end, outerEnd);
+        assert.ok(flashes[0].text.startsWith('◀ end of #@ if'), flashes[0].text);
+    });
+
+    test('flashes in plain YAML too, labelled with the key', async () => {
+        const { document, editor } = await showForFolding('plain.yaml');
+        const metadata = lineOf(document, 'metadata:');
+        await foldAt(editor, metadata);
+        await unfoldAt(metadata);
+        const flashes = inspect(editor).flashes;
+        assert.strictEqual(flashes.length, 1, JSON.stringify(flashes));
+        assert.ok(flashes[0].text.startsWith('◀ end of metadata:'), flashes[0].text);
+    });
+
+    test('folding something else or editing clears the flash', async () => {
+        const { document, editor } = await showUntitled(manyBlocks(4));
+        await foldOnly(0);
+        await unfoldAt(0);
+        assert.strictEqual(inspect(editor).flashes.length, 1);
+        await foldOnly(5);
+        assert.deepStrictEqual(inspect(editor).flashes, [], 'a new fold clears the flash');
+
+        await unfoldAt(5);
+        assert.strictEqual(inspect(editor).flashes.length, 1);
+        await editor.edit((edit) => edit.insert(new vscode.Position(document.lineCount - 1, 0), 'extra: 1\n'));
+        await sleep(STEP_MS);
+        assert.deepStrictEqual(inspect(editor).flashes, [], 'an edit clears the flash');
+
+        await foldOnly(5);
+        await sleep(EDIT_SETTLE_MS);
+        await unfoldAt(5);
+        assert.strictEqual(inspect(editor).flashes.length, 1);
+        await putCursor(editor, 7);
+        assert.strictEqual(inspect(editor).flashes.length, 1, 'moving inside the region keeps the flash');
+        await putCursor(editor, 15);
+        assert.deepStrictEqual(inspect(editor).flashes, [], 'moving out of the region clears the flash');
+    });
+
+    test('scrolling does not flash, and an off-screen end shows in the status bar', async () => {
+        const body = Array.from({ length: 300 }, (_, index) => `  key${index}: ${index}`).join('\n');
+        const { editor } = await showUntitled(`#@ if data.values.big:\nbig:\n${body}\n#@ end\nafter: 1\n`);
+        await foldOnly(0);
+        editor.revealRange(new vscode.Range(0, 0, 0, 0), vscode.TextEditorRevealType.AtTop);
+        await sleep(STEP_MS);
+        assert.deepStrictEqual(inspect(editor).flashes, []);
+
+        await unfoldAt(0);
+        const state = inspect(editor);
+        assert.strictEqual(state.flashes.length, 1);
+        assert.strictEqual(state.status, '$(fold-down) #@ if ends at L302', JSON.stringify(state));
+
+        editor.revealRange(new vscode.Range(301, 0, 301, 0), vscode.TextEditorRevealType.InCenter);
+        await sleep(STEP_MS);
+        assert.strictEqual(inspect(editor).status, undefined, 'the status entry goes away once the end is on screen');
+
+        await foldOnly(1);
+        editor.revealRange(new vscode.Range(0, 0, 0, 0), vscode.TextEditorRevealType.AtTop);
+        await sleep(STEP_MS);
+        editor.revealRange(new vscode.Range(303, 0, 303, 0), vscode.TextEditorRevealType.AtTop);
+        await sleep(STEP_MS);
+        assert.deepStrictEqual(inspect(editor).flashes, [], 'scrolling a fold away and back is not an unfold');
+    });
+
+    test('the first unfold after an edit still flashes', async () => {
+        const { editor } = await showUntitled(manyBlocks(4));
+        await foldOnly(5);
+        // Same line count: VS Code reports no visible-range change for the edit.
+        await editor.edit((edit) => edit.insert(new vscode.Position(2, 9), 'x'));
+        await sleep(EDIT_SETTLE_MS);
+        await unfoldAt(5);
+        assert.deepStrictEqual(inspect(editor).flashes.map((flash) => flash.header), [5], 'after an edit within a line');
+
+        await foldOnly(5);
+        // A new line above the fold moves it down by one.
+        await editor.edit((edit) => edit.insert(new vscode.Position(3, 0), '  extra: 1\n'));
+        await sleep(EDIT_SETTLE_MS);
+        await unfoldAt(6);
+        assert.deepStrictEqual(inspect(editor).flashes.map((flash) => flash.header), [6], 'after an edit that adds a line above');
+    });
+
+    test('scrolling folded children into view keeps the flash', async () => {
+        const groups = Array.from({ length: 100 }, (_, index) => `  group${index}:\n    a: 1\n    b: 2`).join('\n');
+        const { document, editor } = await showUntitled(`#@ if data.values.big:\nbig:\n${groups}\n#@ end\nafter: 1\n`);
+        const groupLines = Array.from({ length: 100 }, (_, index) => 2 + index * 3);
+        await vscode.commands.executeCommand('editor.fold', { levels: 1, direction: 'down', selectionLines: groupLines });
+        await sleep(STEP_MS);
+        await foldOnly(0);
+        editor.revealRange(new vscode.Range(0, 0, 0, 0), vscode.TextEditorRevealType.AtTop);
+        await sleep(STEP_MS);
+        await unfoldAt(0);
+        assert.strictEqual(inspect(editor).flashes.length, 1, 'unfolded');
+        const end = lineOf(document, '#@ end') - 1;
+
+        editor.revealRange(new vscode.Range(end + 1, 0, end + 1, 0), vscode.TextEditorRevealType.InCenter);
+        await sleep(STEP_MS);
+        assert.ok(hiddenLines(editor).includes(end - 1), 'the children are still folded');
+        assert.strictEqual(inspect(editor).flashes.length, 1, 'folded children scrolling into view are not new folds');
+        assert.strictEqual(inspect(editor).status, undefined, 'the end is on screen');
+    });
+
+    test('the status entry outlives the flash until the end is seen or the region is left', async () => {
+        await set('folding.flashDuration', 300);
+        const { editor } = await showUntitled(bigBlock(300));
+        await foldOnly(0);
+        editor.revealRange(new vscode.Range(0, 0, 0, 0), vscode.TextEditorRevealType.AtTop);
+        await sleep(STEP_MS);
+        await unfoldAt(0);
+        await sleep(600);
+        let state = inspect(editor);
+        assert.deepStrictEqual(state.flashes, [], 'the flash faded');
+        assert.strictEqual(state.status, '$(fold-down) #@ if ends at L302', 'the status entry stays');
+
+        await vscode.commands.executeCommand('yttLanguageSupport.revealLine', { line: 301 });
+        await sleep(STEP_MS);
+        assert.strictEqual(editor.selection.active.line, 301, 'clicking it goes to the end');
+        assert.strictEqual(inspect(editor).status, undefined, 'gone once the end is on screen');
+
+        await foldOnly(0);
+        editor.revealRange(new vscode.Range(0, 0, 0, 0), vscode.TextEditorRevealType.AtTop);
+        await sleep(STEP_MS);
+        await unfoldAt(0);
+        await sleep(600);
+        assert.ok(inspect(editor).status, 'shown again for the next unfold');
+        await putCursor(editor, 303);
+        state = inspect(editor);
+        assert.strictEqual(state.status, undefined, 'gone once the cursor leaves the region');
+    });
+
+    test('scrolling past the last key of a file never flashes it', async () => {
+        // The last key runs to the end of the file, so when it is the bottom
+        // row nothing visible follows it, which looks like a fold.
+        const fields = Array.from({ length: 60 }, (_, index) => `field${index}: ${index}`).join('\n');
+        const spec = Array.from({ length: 200 }, (_, index) => `  key${index}: ${index}`).join('\n');
+        await vscode.commands.executeCommand('workbench.action.closePanel');
+        await showUntitled(`apiVersion: v1\nkind: ConfigMap\n${fields}\nspec:\n${spec}\n`);
+        const seen = [];
+        try {
+            // A smaller editor than when the file was first shown.
+            await vscode.commands.executeCommand('workbench.action.togglePanel');
+            // The panel takes focus; editorScroll scrolls the focused editor.
+            await vscode.commands.executeCommand('workbench.action.focusActiveEditorGroup');
+            await sleep(STEP_MS);
+            vscode.window.activeTextEditor.revealRange(new vscode.Range(0, 0, 0, 0), vscode.TextEditorRevealType.AtTop);
+            await sleep(STEP_MS);
+            for (let step = 0; step < 120; step++) {
+                await vscode.commands.executeCommand('editorScroll', { to: 'down', by: 'line', value: 1 });
+                await sleep(30);
+                // Focusing the editor group can hand out a new editor object.
+                seen.push(...inspect(vscode.window.activeTextEditor).flashes.map((flash) => flash.text));
+            }
+            const top = vscode.window.activeTextEditor.visibleRanges[0].start.line;
+            assert.ok(top >= 100, `the editor scrolled (top line ${top})`);
+        } finally {
+            await vscode.commands.executeCommand('workbench.action.closePanel');
+        }
+        assert.deepStrictEqual([...new Set(seen)], [], 'scrolling is not an unfold');
+    });
+
+    test('with highlightOnUnfold off, Unfold All reports nothing', async () => {
+        await set('folding.highlightOnUnfold', 'off');
+        const documents = Array.from({ length: 20 }, (_, index) =>
+            `---\n#@ if data.values.item${index}:\nitem${index}:\n  name: a\n  value: b\n#@ end`).join('\n') + '\n';
+        const { editor } = await showUntitled(documents);
+        await vscode.commands.executeCommand('editor.foldAll');
+        await sleep(STEP_MS);
+        await vscode.commands.executeCommand('editor.unfoldAll');
+        await sleep(STEP_MS);
+        const state = inspect(editor);
+        assert.deepStrictEqual(state.flashes, []);
+        assert.strictEqual(state.bulkUnfold, 0, 'no Unfold All report');
+    });
+
+    test('unfolding many regions at once does not flash', async () => {
+        // Separate documents, so Unfold All opens many folds even when a YAML
+        // extension also folds each document's root mapping.
+        const documents = Array.from({ length: 20 }, (_, index) =>
+            `---\n#@ if data.values.item${index}:\nitem${index}:\n  name: a\n  value: b\n#@ end`).join('\n') + '\n';
+        const { editor } = await showUntitled(documents);
+        await vscode.commands.executeCommand('editor.foldAll');
+        await sleep(STEP_MS);
+        await vscode.commands.executeCommand('editor.unfoldAll');
+        await sleep(STEP_MS);
+        const state = inspect(editor);
+        assert.deepStrictEqual(state.flashes, []);
+        assert.ok(state.bulkUnfold > 8, `bulkUnfold: ${state.bulkUnfold}`);
+    });
+
+    test('highlightOnUnfold off disables the flash', async () => {
+        await set('folding.highlightOnUnfold', 'off');
+        const { document, editor } = await showForFolding('branches.yaml');
+        const elseLine = lineOf(document, '#@ else:');
+        await foldAt(editor, elseLine);
+        await unfoldAt(elseLine);
+        assert.deepStrictEqual(inspect(editor).flashes, []);
+    });
+
+    test('the scope bar marks the #@ branch that contains the cursor', async () => {
+        const { document, editor } = await showForFolding('branches.yaml');
+        const elseLine = lineOf(document, '#@ else:');
+        const operator = lineOf(document, 'operator:', 3);
+        const innerEnd = lineOf(document, '#@ end', 1);
+        await putCursor(editor, operator, 4);
+        assert.deepStrictEqual(inspect(editor).scope, { start: elseLine, end: innerEnd }, 'the last branch runs through its #@ end');
+
+        await putCursor(editor, lineOf(document, 'kind: ConfigMap'));
+        assert.strictEqual(inspect(editor).scope, null, 'no scope outside #@ blocks');
+
+        await set('folding.activeScope', 'innermost');
+        await putCursor(editor, operator, 4);
+        assert.deepStrictEqual(inspect(editor).scope, { start: operator, end: operator + 1 });
+
+        await set('folding.activeScope', 'off');
+        await putCursor(editor, operator, 5);
+        assert.strictEqual(inspect(editor).scope, null);
+    });
+
+    test('on a #@ end line the scope bar marks the block it closes', async () => {
+        const { document, editor } = await showForFolding('values-from.yaml');
+        const forLine = lineOf(document, '#@ for s in data.values.shards:');
+        const platform = lineOf(document, '#@ if(hasattr(data.values, "platform")):');
+        const a = lineOf(document, '#@ if(data.values.platform == "a"):');
+        const aEnd = lineOf(document, '#@ end', 1);
+        const platformEnd = lineOf(document, '#@ end', 3);
+        const forEnd = lineOf(document, '#@ end', 6);
+
+        await putCursor(editor, a + 1);
+        assert.deepStrictEqual(inspect(editor).scope, { start: a, end: aEnd }, 'a branch runs through its #@ end');
+        await putCursor(editor, aEnd);
+        assert.deepStrictEqual(inspect(editor).scope, { start: a, end: aEnd }, '#@ end of the inner block');
+        await putCursor(editor, platformEnd);
+        assert.deepStrictEqual(inspect(editor).scope, { start: platform, end: platformEnd }, '#@ end of the outer block');
+        assert.deepStrictEqual(inspect(editor).summaries, [{ line: platform, text: `▾ block L${platform + 1}–L${platformEnd + 1}` }],
+            'the summary describes the whole block the bar marks');
+        const debug = lineOf(document, '#@ if data.values.debug:');
+        const debugEnd = lineOf(document, '#@ end', 5);
+        await putCursor(editor, debugEnd);
+        assert.deepStrictEqual(inspect(editor).summaries, [{ line: debug, text: `▾ block L${debug + 1}–L${debugEnd + 1} · 2 branches` }]);
+        await putCursor(editor, forEnd);
+        assert.deepStrictEqual(inspect(editor).scope, { start: forLine, end: forEnd }, '#@ end of the #@ for');
+        assert.ok(inspect(editor).summaries.some((summary) => summary.line === forLine), 'the summary follows the marked block');
+    });
+
+    test('Fold #@ Branches folds the innermost blocks and keeps the outline visible', async () => {
+        const { document, editor } = await showForFolding('values-from.yaml');
+        const platform = lineOf(document, '#@ if(hasattr(data.values, "platform")):');
+        const a = lineOf(document, '#@ if(data.values.platform == "a"):');
+        const b = lineOf(document, '#@ if(data.values.platform == "b"):');
+        const extra = lineOf(document, '#@ if(hasattr(s, "extra")):');
+        const debug = lineOf(document, '#@ if data.values.debug:');
+        const elseLine = lineOf(document, '#@ else:');
+
+        await putCursor(editor, 0);
+        const folded = await vscode.commands.executeCommand('yttLanguageSupport.foldBranches');
+        await sleep(STEP_MS);
+        assert.deepStrictEqual(folded, [a, b, extra, debug, elseLine]);
+        const hidden = hiddenLines(editor);
+        assert.deepStrictEqual(hidden, [a + 1, a + 2, b + 1, b + 2, extra + 1, extra + 2, debug + 1, elseLine + 1, elseLine + 2, elseLine + 3]);
+        assert.ok(!hidden.includes(platform));
+
+        await vscode.commands.executeCommand('editor.unfoldAll');
+        await putCursor(editor, b + 1);
+        assert.deepStrictEqual(await vscode.commands.executeCommand('yttLanguageSupport.foldBranches'), [a, extra, debug, elseLine],
+            'the block with the cursor stays open');
+    });
+
+    test('typing waits for a pause before refreshing the cues', async () => {
+        const { document, editor } = await showForFolding('branches.yaml');
+        const kind = lineOf(document, 'kind: Secret');
+        await putCursor(editor, kind, document.lineAt(kind).text.length);
+        await sleep(400);
+        const before = inspect(editor).refreshes;
+        for (let index = 0; index < 8; index++) {
+            await editor.edit((edit) => edit.insert(editor.selection.active, 'x'));
+            await sleep(60);
+        }
+        assert.strictEqual(inspect(editor).refreshes, before, 'no refresh while typing');
+        await sleep(500);
+        assert.ok(inspect(editor).refreshes > before, 'refreshes after the pause');
+    });
+
+    test('plain YAML never computes the ytt structure', async () => {
+        const { document, editor } = await showForFolding('plain.yaml');
+        const metadata = lineOf(document, 'metadata:');
+        await putCursor(editor, metadata + 1);
+        await vscode.commands.executeCommand('vscode.executeHoverProvider', document.uri, new vscode.Position(metadata, 2));
+        await vscode.commands.executeCommand('vscode.executeSelectionRangeProvider', document.uri, [new vscode.Position(metadata, 2)]);
+        await foldAt(editor, metadata);
+        await unfoldAt(metadata);
+        assert.strictEqual(inspect(editor).flashes.length, 1, 'the flash still works');
+        assert.strictEqual(api.getAnalysis(document).foldingComputed, false);
+    });
+
+    test('no scope bar or summaries in plain YAML', async () => {
+        const { editor } = await showForFolding('plain.yaml');
+        await putCursor(editor, 2);
+        assert.strictEqual(inspect(editor).scope, null);
+        assert.deepStrictEqual(inspect(editor).summaries, []);
+    });
+
+    test('summaries describe the active branch and folded #@ headers', async () => {
+        const { document, editor } = await showForFolding('branches.yaml');
+        const ifLine = lineOf(document, '#@ if data.values.environment in ["dev", "test"]:');
+        const elifLine = lineOf(document, '#@ elif data.values.environment in ["stage"]:');
+        const elseLine = lineOf(document, '#@ else:');
+        await putCursor(editor, elseLine + 2);
+        assert.deepStrictEqual(inspect(editor).summaries, [
+            { line: elseLine, text: `▾ 3 lines → L${elseLine + 4} · end L${elseLine + 5}` }
+        ]);
+
+        await foldAt(editor, elifLine);
+        await putCursor(editor, ifLine + 2);
+        assert.deepStrictEqual(inspect(editor).summaries, [
+            { line: ifLine, text: `▾ 6 lines → L${ifLine + 7} · elif L${elifLine + 1}` },
+            { line: elifLine, text: `⋯ 6 hidden lines · L${elifLine + 2}–L${elifLine + 7}` }
+        ]);
+
+        await set('folding.regionSummary', 'always');
+        await sleep(STEP_MS);
+        const lines = inspect(editor).summaries.map((summary) => summary.line);
+        assert.deepStrictEqual(lines, [1, ifLine, elifLine, elseLine]);
+
+        await set('folding.regionSummary', 'off');
+        await sleep(STEP_MS);
+        assert.deepStrictEqual(inspect(editor).summaries, []);
+    });
+
+    test('hover on a #@ line shows the block structure', async () => {
+        const document = await openFixture('branches.yaml');
+        const ifLine = lineOf(document, '#@ if data.values.environment in ["dev", "test"]:');
+        const hoverText = async (line) => {
+            const hovers = await vscode.commands.executeCommand('vscode.executeHoverProvider', document.uri, new vscode.Position(line, 4));
+            return hovers.flatMap((hover) => hover.contents.map((content) => content.value || String(content))).join('\n');
+        };
+
+        const text = await hoverText(ifLine);
+        assert.ok(text.includes('**`#@ if`** block · L11–L29\n'), `the title has no line count that would not add up: ${text}`);
+        assert.ok(text.includes("| ▶ `#@ if data.values.environment in [\"dev\", \"test\"]:` | L11–L17 | 6 lines |"), text);
+        assert.ok(text.includes('| `#@ elif data.values.environment in [\"stage\"]:` | L18–L24 | 6 lines |'), text);
+        assert.ok(text.includes('| `#@ else:` | L25–L28 | 3 lines |'), text);
+        assert.ok(text.includes('| `#@ end` | L29 | |'), text);
+        assert.ok(text.includes('[Select branch](command:yttLanguageSupport.selectLines'), text);
+
+        assert.ok((await hoverText(lineOf(document, '#@ end', 1))).includes('| ▶ `#@ end` | L29 | |'));
+        assert.ok(!(await hoverText(ifLine + 2)).includes('block ·'), 'no ytt hover on YAML lines');
+
+        await set('folding.hover', false);
+        assert.ok(!(await hoverText(ifLine)).includes('block ·'), 'folding.hover off');
+    });
+
+    test('Select Fold Region selects the region and grows on repeat', async () => {
+        const { document, editor } = await showForFolding('branches.yaml');
+        const elseLine = lineOf(document, '#@ else:');
+        const operator = lineOf(document, 'operator:', 3);
+        await putCursor(editor, operator, 2);
+        const lines = () => [editor.selection.start.line, editor.selection.end.line];
+        const selectRegion = () => vscode.commands.executeCommand('yttLanguageSupport.selectFoldRegion');
+
+        await selectRegion();
+        assert.deepStrictEqual(lines(), [operator, operator + 1]);
+        assert.strictEqual(editor.selection.start.character, 0);
+        assert.strictEqual(editor.selection.end.character, document.lineAt(operator + 1).text.length);
+        // The block scalar is the only node in the #@ else branch, so the
+        // branch owns that fold.
+        await selectRegion();
+        assert.deepStrictEqual(lines(), [elseLine, elseLine + 3], '#@ else branch');
+        await selectRegion();
+        const [start, end] = lines();
+        assert.ok(start < elseLine && end >= elseLine + 3, `parent region ${start}-${end}`);
+    });
+
+    test('Unfold and Select reveals and selects a folded region', async () => {
+        const { document, editor } = await showForFolding('branches.yaml');
+        const elseLine = lineOf(document, '#@ else:');
+        await foldAt(editor, elseLine);
+        await putCursor(editor, elseLine);
+        await vscode.commands.executeCommand('yttLanguageSupport.unfoldAndSelect');
+        await sleep(STEP_MS);
+        assert.deepStrictEqual(hiddenLines(editor), []);
+        assert.deepStrictEqual([editor.selection.start.line, editor.selection.end.line], [elseLine, elseLine + 3]);
+    });
+
+    test('region start/end and branch navigation', async () => {
+        const { document, editor } = await showForFolding('branches.yaml');
+        const ifLine = lineOf(document, '#@ if data.values.environment in ["dev", "test"]:');
+        const elifLine = lineOf(document, '#@ elif data.values.environment in ["stage"]:');
+        const elseLine = lineOf(document, '#@ else:');
+        const innerEnd = lineOf(document, '#@ end', 1);
+        const outerEnd = lineOf(document, '#@ end', 2);
+        const operator = lineOf(document, 'operator:', 3);
+        const run = async (command) => {
+            await vscode.commands.executeCommand(`yttLanguageSupport.${command}`);
+            return editor.selection.active.line;
+        };
+
+        await putCursor(editor, operator);
+        assert.strictEqual(await run('goToRegionEnd'), operator + 1);
+        assert.strictEqual(await run('goToRegionEnd'), innerEnd, 'regions ending on the same line are skipped; stringData ends on the inner #@ end');
+        assert.strictEqual(await run('goToRegionEnd'), outerEnd);
+        await putCursor(editor, operator);
+        assert.strictEqual(await run('goToRegionStart'), elseLine, 'from a region header, go to the parent start');
+
+        await putCursor(editor, ifLine + 2);
+        assert.strictEqual(await run('goToNextBranch'), elifLine);
+        assert.strictEqual(await run('goToNextBranch'), elseLine);
+        assert.strictEqual(await run('goToNextBranch'), innerEnd);
+        assert.strictEqual(await run('goToNextBranch'), ifLine, 'wraps around');
+        assert.strictEqual(await run('goToPreviousBranch'), innerEnd, 'wraps around backwards');
+        assert.strictEqual(await run('goToPreviousBranch'), elseLine);
+        assert.strictEqual(editor.selection.active.character, 2, 'lands on the first non-blank character');
+    });
+
+    test('Expand Selection follows fold regions and whole #@ blocks', async () => {
+        const document = await openFixture('branches.yaml');
+        const ifLine = lineOf(document, '#@ if data.values.environment in ["dev", "test"]:');
+        const elseLine = lineOf(document, '#@ else:');
+        const innerEnd = lineOf(document, '#@ end', 1);
+        const operator = lineOf(document, 'operator:', 3);
+        const [result] = await vscode.commands.executeCommand('vscode.executeSelectionRangeProvider', document.uri, [new vscode.Position(operator + 1, 6)]);
+        const spans = [];
+        for (let current = result; current; current = current.parent) {
+            spans.push(`${current.range.start.line}-${current.range.end.line}`);
+        }
+        for (const expected of [`${operator}-${operator + 1}`, `${elseLine}-${elseLine + 3}`, `${ifLine}-${innerEnd}`]) {
+            assert.ok(spans.includes(expected), `${expected} missing from ${spans.join(' ')}`);
+        }
+    });
+
+    test('the manifest contributes the commands, settings and colors', () => {
+        const manifest = vscode.extensions.getExtension(EXTENSION_ID).packageJSON;
+        const commands = manifest.contributes.commands.map((command) => command.command);
+        for (const id of ['selectFoldRegion', 'unfoldAndSelect', 'goToRegionStart', 'goToRegionEnd', 'goToNextBranch', 'goToPreviousBranch', 'foldBranches']) {
+            assert.ok(commands.includes(`yttLanguageSupport.${id}`), id);
+        }
+        const hidden = manifest.contributes.menus.commandPalette.filter((entry) => entry.when === 'false').map((entry) => entry.command);
+        assert.deepStrictEqual(hidden.sort(), ['yttLanguageSupport.revealLine', 'yttLanguageSupport.selectLines']);
+        const colors = manifest.contributes.colors.map((color) => color.id);
+        assert.deepStrictEqual(colors, ['ytt.unfoldedRegionBackground', 'ytt.unfoldedRegionBorder', 'ytt.activeScopeBorder', 'ytt.regionSummaryForeground']);
+        for (const key of KEYS) {
+            assert.ok(manifest.contributes.configuration.properties[`yttLanguageSupport.${key}`], key);
+        }
     });
 });
 

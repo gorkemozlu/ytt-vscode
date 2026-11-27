@@ -3,6 +3,7 @@
 const { execFile } = require('child_process');
 const path = require('path');
 const vscode = require('vscode');
+const regions = require('./regions');
 
 const PLAIN_COMMENT_DIAGNOSTIC_CODE = 'prefer-ytt-comment';
 const COMMENT_REFRESH_DELAY_MS = 300;
@@ -10,6 +11,13 @@ const VALIDATION_TIMEOUT_MS = 30000;
 const VALIDATION_MAX_BUFFER = 10 * 1024 * 1024;
 const MAX_EMBEDDED_DEPTH = 4;
 const MANAGED_SCHEMES = new Set(['file', 'untitled']);
+const RED_HAT_YAML_ID = 'redhat.vscode-yaml';
+const FOLDING_REREGISTER_ECHO_MS = 2000;
+const FOLDING_REREGISTER_INTERVAL_MS = 10000;
+const RED_HAT_WATCH_INTERVAL_MS = 500;
+const RED_HAT_WATCH_MS = 60000;
+// How often the folding provider has registered, for tests.
+const foldingRegistrations = { count: 0 };
 
 // Line kinds produced by analyzeScope().
 const BLANK = 0;
@@ -82,7 +90,14 @@ function analyzeDocument(document) {
         embeddedYtt = !yttAware && text.includes('#@') && hasEmbeddedYttMarkers(lines, getScope());
     }
 
-    let folding;
+    let structure;
+    const getStructure = () => {
+        if (!structure) {
+            structure = computeFoldingStructure(lines);
+        }
+        return structure;
+    };
+
     return {
         lines,
         yttAware,
@@ -93,10 +108,16 @@ function analyzeDocument(document) {
             return getScope();
         },
         get folding() {
-            if (!folding) {
-                folding = computeFoldingRanges(lines);
-            }
-            return folding;
+            return getStructure().ranges;
+        },
+        // Whether the folding structure has been computed, for tests.
+        get foldingComputed() {
+            return Boolean(structure);
+        },
+        // `#@ if/elif/else/for/def ... #@ end` chains, used by the region
+        // features (scope bar, summaries, hover, navigation).
+        get chains() {
+            return getStructure().chains;
         }
     };
 }
@@ -245,13 +266,30 @@ function isTextLine(analysis, line) {
 // ---------------------------------------------------------------------------
 
 function computeFoldingRanges(lines) {
-    const out = [];
-    foldScope(lines, 0, 0, out);
-    return out.sort((left, right) => left.start - right.start || right.end - left.end);
+    return computeFoldingStructure(lines).ranges;
 }
 
-function foldScope(lines, offset, depth, out) {
+function computeFoldingStructure(lines) {
+    const out = [];
+    const chains = [];
+    foldScope(lines, 0, 0, out, chains);
+    return {
+        ranges: out.sort((left, right) => left.start - right.start || right.end - left.end),
+        chains: chains.sort((left, right) => left.branches[0].line - right.branches[0].line)
+    };
+}
+
+function foldScope(lines, offset, depth, out, chains) {
     const scope = analyzeScope(lines);
+    const localChains = collectControlChains(lines, scope);
+    for (const chain of localChains) {
+        chains.push({
+            kind: chain.kind,
+            branches: chain.branches.map((branch) => ({ keyword: branch.keyword, line: branch.line + offset })),
+            end: chain.end >= 0 ? chain.end + offset : -1
+        });
+    }
+
     const ends = computeStructureEnds(lines, scope);
     const yaml = [];
 
@@ -267,7 +305,8 @@ function foldScope(lines, offset, depth, out) {
     collectStarlarkRanges(lines, scope, controls);
     const clipped = clipToParents(controls, yaml, lines, scope);
 
-    for (const range of mergeRanges(clipped, yaml)) {
+    const extended = extendThroughClosers(yaml, localChains, scope);
+    for (const range of mergeRanges(clipped, dropBranchDuplicates(clipped, extended, scope))) {
         out.push({ start: range.start + offset, end: range.end + offset, region: range.region });
     }
 
@@ -281,8 +320,63 @@ function foldScope(lines, offset, depth, out) {
         const inner = lines
             .slice(scalar.start, scalar.end + 1)
             .map((line) => line.slice(Math.min(scalar.contentIndent, leadingWhitespace(line))));
-        foldScope(inner, offset + scalar.start, depth + 1, out);
+        foldScope(inner, offset + scalar.start, depth + 1, out, chains);
     }
+}
+
+/**
+ * A YAML node can end with a `#@` block whose `#@ end` comes after the node's
+ * last content line. Folding the node hides the block's `#@ if` line, so the
+ * fold also takes the `#@ end`; otherwise it would show up alone. Only `#@ end`
+ * lines whose block opened inside the node are taken.
+ */
+function extendThroughClosers(yaml, chains, scope) {
+    const openerByEnd = new Map();
+    for (const chain of chains) {
+        if (chain.end >= 0) {
+            openerByEnd.set(chain.end, chain.branches[0].line);
+        }
+    }
+
+    return yaml.map((range) => {
+        if (range.document) {
+            return range;
+        }
+        let end = range.end;
+        for (;;) {
+            // Blank and `#!` comment lines may sit between the content and the
+            // `#@ end`; they are only taken when an `#@ end` follows.
+            let next = end + 1;
+            while (next < scope.kinds.length && (scope.kinds[next] === BLANK || scope.kinds[next] === COMMENT)) {
+                next++;
+            }
+            const opener = openerByEnd.get(next);
+            if (opener === undefined || opener <= range.start || opener > end) {
+                break;
+            }
+            end = next;
+        }
+        return end === range.end ? range : { ...range, end };
+    });
+}
+
+/**
+ * A `#@` branch that holds a single YAML node folds the same lines as that
+ * node. Two fold arrows for one block are noise, and the YAML one would let
+ * the `#@` header stand alone, so the branch keeps the fold.
+ */
+function dropBranchDuplicates(controls, yaml, scope) {
+    return yaml.filter((range) => range.document || !controls.some((control) =>
+        control.end === range.end && control.start < range.start && onlyDirectivesBetween(scope, control.start, range.start)));
+}
+
+function onlyDirectivesBetween(scope, start, end) {
+    for (let index = start + 1; index < end; index++) {
+        if (scope.kinds[index] === CONTENT || scope.kinds[index] === TEXT) {
+            return false;
+        }
+    }
+    return true;
 }
 
 function nextContentLine(kinds, fromIndex) {
@@ -455,6 +549,50 @@ function collectControlRanges(lines, scope, ends) {
     }
 
     return ranges;
+}
+
+/** The `#@ if` / `#@ elif` / `#@ else` / `#@ end` lines that belong together. */
+function collectControlChains(lines, scope) {
+    const chains = [];
+    const stack = [];
+    for (let index = 0; index < lines.length; index++) {
+        if (scope.kinds[index] !== YTT) {
+            continue;
+        }
+
+        const line = lines[index];
+        const single = /^\s*#@\s*((?:if|for)\/end)\b/.exec(line);
+        if (single) {
+            chains.push({ kind: single[1], branches: [{ keyword: single[1], line: index }], end: -1 });
+            continue;
+        }
+
+        const open = YTT_OPEN_PATTERN.exec(line);
+        if (open) {
+            const chain = { kind: open[1], branches: [{ keyword: open[1], line: index }], end: -1 };
+            stack.push(chain);
+            chains.push(chain);
+            continue;
+        }
+
+        const branch = YTT_BRANCH_PATTERN.exec(line);
+        if (branch) {
+            const current = stack[stack.length - 1];
+            if (current && current.kind === 'if') {
+                current.branches.push({ keyword: branch[1], line: index });
+            }
+            continue;
+        }
+
+        if (YTT_END_PATTERN.test(line)) {
+            const current = stack.pop();
+            if (current) {
+                current.end = index;
+            }
+        }
+    }
+
+    return chains;
 }
 
 function scanBrackets(code) {
@@ -634,6 +772,119 @@ function provideFoldingRanges(document) {
         range.end,
         range.region ? vscode.FoldingRangeKind.Region : undefined
     ));
+}
+
+/**
+ * Registers the folding provider so that VS Code prefers it over Red Hat YAML.
+ *
+ * VS Code merges the folds of all providers. Where two start on the same line
+ * it keeps the most recently registered provider's, and it drops folds that
+ * cross a fold it already kept. Red Hat YAML treats `#@` lines as comments
+ * and folds a list item through the `#@` lines after it, so when it wins, the
+ * `#@ if` folds disappear and folding an item hides `#@ end` lines.
+ *
+ * So the provider registers again once Red Hat YAML has started (it is never
+ * started from here: it only activates for its own languages, not for ytt),
+ * and again whenever VS Code asks for a document version it already answered,
+ * which is what happens when another provider registers (for example after
+ * the YAML language server restarts). Tab switches also ask again, so
+ * re-registering is limited to once per FOLDING_REREGISTER_INTERVAL_MS.
+ */
+function createFoldingRegistration() {
+    const selector = [{ language: 'ytt' }, { language: 'yaml' }];
+    const answered = new WeakMap();
+    let registration;
+    let registeredAt = 0;
+    let pending;
+    let watcher;
+    let disposed = false;
+
+    const competing = () => Boolean(vscode.extensions.getExtension(RED_HAT_YAML_ID));
+
+    const register = () => {
+        clearTimeout(pending);
+        pending = undefined;
+        if (disposed) {
+            return;
+        }
+        if (registration) {
+            registration.dispose();
+        }
+        registration = vscode.languages.registerFoldingRangeProvider(selector, provider);
+        registeredAt = Date.now();
+        foldingRegistrations.count++;
+    };
+
+    const requestRegister = () => {
+        const sinceLast = Date.now() - registeredAt;
+        // VS Code asks every provider again right after a registration; those
+        // calls are an echo of our own registration, not a competitor.
+        if (pending || sinceLast < FOLDING_REREGISTER_ECHO_MS) {
+            return;
+        }
+        pending = setTimeout(register, Math.max(0, FOLDING_REREGISTER_INTERVAL_MS - sinceLast));
+    };
+
+    const provider = {
+        provideFoldingRanges(document) {
+            if (competing()) {
+                if (answered.get(document) === document.version) {
+                    requestRegister();
+                }
+                answered.set(document, document.version);
+            }
+            return provideFoldingRanges(document);
+        }
+    };
+
+    // Red Hat YAML activates on its own when a YAML file opens. Wait for that
+    // (without triggering it) and register after it.
+    const watchRedHat = () => {
+        clearInterval(watcher);
+        watcher = undefined;
+        const redHat = vscode.extensions.getExtension(RED_HAT_YAML_ID);
+        if (!redHat || disposed) {
+            return;
+        }
+        if (redHat.isActive) {
+            register();
+            return;
+        }
+        const startedAt = Date.now();
+        watcher = setInterval(() => {
+            if (redHat.isActive) {
+                clearInterval(watcher);
+                watcher = undefined;
+                register();
+            } else if (Date.now() - startedAt > RED_HAT_WATCH_MS) {
+                clearInterval(watcher);
+                watcher = undefined;
+            }
+        }, RED_HAT_WATCH_INTERVAL_MS);
+    };
+
+    register();
+    watchRedHat();
+    const extensionsListener = vscode.extensions.onDidChange(watchRedHat);
+    const documentListener = vscode.workspace.onDidOpenTextDocument((document) => {
+        const redHat = vscode.extensions.getExtension(RED_HAT_YAML_ID);
+        if (document.languageId === 'yaml' && redHat && !redHat.isActive && !watcher) {
+            watchRedHat();
+        }
+    });
+
+    return {
+        dispose() {
+            disposed = true;
+            clearTimeout(pending);
+            clearInterval(watcher);
+            extensionsListener.dispose();
+            documentListener.dispose();
+            if (registration) {
+                registration.dispose();
+            }
+        }
+    };
 }
 
 // ---------------------------------------------------------------------------
@@ -1137,13 +1388,14 @@ function activate(context) {
         return result;
     };
 
+    const regionFeatures = regions.createRegionFeatures({ getAnalysis, getConfiguration });
+    internal.regions = { inspect: regionFeatures.inspect, refresh: regionFeatures.refresh, ...regions.pure };
+
     context.subscriptions.push(
+        ...regionFeatures.disposables,
         commentDiagnostics,
         validationDiagnostics,
-        vscode.languages.registerFoldingRangeProvider(
-            [{ language: 'ytt' }, { language: 'yaml' }],
-            { provideFoldingRanges }
-        ),
+        createFoldingRegistration(),
         vscode.languages.registerCodeActionsProvider(
             [{ language: 'ytt' }, { language: 'yaml' }],
             createCommentCodeActionProvider(),
@@ -1206,6 +1458,7 @@ const internal = {
     isYttAwareDocument,
     parseYttErrors,
     provideFoldingRanges,
+    foldingRegistrations,
     runValidation,
     buildValidationCommand,
     kinds: { BLANK, COMMENT, YTT, CONTENT, TEXT }
