@@ -1,0 +1,35 @@
+---
+#@ if data.values.version in ["1.0", "1.1"]:
+apiVersion: v1
+kind: Secret
+metadata:
+  name: #@ "operator-{}-values".format(data.values.name)
+  namespace: packages
+  annotations:
+    kapp.k14s.io/delete-strategy: orphan
+stringData:
+  #@ if data.values.environment in ["dev", "test"]:
+  values.yaml: |-
+    operator:
+      enabled: true
+      resources:
+        limits:
+          memory: 512Mi
+  #@ elif data.values.environment in ["stage"]:
+  values.yaml: |-
+    operator:
+      enabled: true
+      resources:
+        limits:
+          memory: 1024Mi
+  #@ else:
+  values.yaml: |-
+    operator:
+      enabled: true
+  #@ end
+#@ end
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: after

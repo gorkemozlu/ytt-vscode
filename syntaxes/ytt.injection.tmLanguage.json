@@ -1,6 +1,6 @@
 {
   "scopeName": "ytt.injection",
-  "injectionSelector": "L:source.yaml",
+  "injectionSelector": "L:source.yaml, L:source.ytt",
   "patterns": [
     {
       "include": "#ytt-text-template"
@@ -9,13 +9,13 @@
       "include": "#ytt-inline-expression"
     },
     {
-      "include": "#ytt-annotations"
-    },
-    {
       "include": "#ytt-definitions"
     },
     {
       "include": "#ytt-directives"
+    },
+    {
+      "include": "#ytt-annotations"
     },
     {
       "include": "#ytt-statements"
@@ -51,13 +51,16 @@
       "patterns": [
         {
           "name": "meta.annotation.ytt",
-          "begin": "^\\s*(#@)(overlay|yaml|data|schema)(/[\\w-]+)+\\b",
+          "begin": "^\\s*(#@)(?!(?:if|for)/end\\b)([a-z][\\w-]*)((?:/[\\w-]+)+)",
           "beginCaptures": {
             "1": {
               "name": "punctuation.definition.directive.ytt"
             },
             "2": {
               "name": "support.type.annotation-root.ytt"
+            },
+            "3": {
+              "name": "support.type.annotation.ytt"
             }
           },
           "end": "$",
@@ -73,7 +76,7 @@
       "patterns": [
         {
           "name": "meta.function.ytt",
-          "begin": "^\\s*(#@)\\s*(def)\\s*([A-Za-z_][\\w]*)",
+          "begin": "^\\s*(#@)\\s*(def)\\s+([A-Za-z_]\\w*)",
           "beginCaptures": {
             "1": {
               "name": "punctuation.definition.directive.ytt"
@@ -98,7 +101,7 @@
       "patterns": [
         {
           "name": "meta.directive.ytt",
-          "begin": "^\\s*(#@)\\s*(if/end|for/end|if|elif|else|for|end|load|return|yaml)\\b",
+          "begin": "^\\s*(#@)\\s*(if/end|for/end|if|elif|else|for|end|load|return|pass|break|continue)\\b",
           "beginCaptures": {
             "1": {
               "name": "punctuation.definition.directive.ytt"
@@ -237,11 +240,15 @@
         },
         {
           "name": "support.variable.module.ytt",
-          "match": "\\b(?:assert|data|overlay|struct|template|yaml)\\b"
+          "match": "\\b(?:assert|data|overlay|struct|template|yaml|json|base64|regexp|url|math|ip|version|library)\\b"
         },
         {
           "name": "keyword.operator.logical.ytt",
           "match": "\\b(?:and|or|not|in)\\b"
+        },
+        {
+          "name": "keyword.control.inline.ytt",
+          "match": "\\b(?:if|else|for|lambda)\\b"
         },
         {
           "name": "keyword.operator.comparison.ytt",

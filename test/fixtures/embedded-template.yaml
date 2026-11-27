@@ -1,0 +1,28 @@
+apiVersion: kappctrl.k14s.io/v1alpha1
+kind: App
+metadata:
+  name: demo
+spec:
+  template:
+  - ytt:
+      inline:
+        paths:
+          overlay.yaml: |
+            #@ load("@ytt:overlay", "overlay")
+            #@overlay/match by=overlay.subset({"kind": "Deployment"})
+            ---
+            spec:
+              template:
+                spec:
+                  #@ if True:
+                  replicas: 2
+                  #@ end
+            ---
+            metadata:
+              name: other
+          script.sh: |
+            #!/bin/bash
+            # install dependencies
+            echo "done"
+  deploy:
+  - kapp: {}

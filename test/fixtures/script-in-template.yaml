@@ -1,0 +1,11 @@
+#@ load("@ytt:data", "data")
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: #@ data.values.name
+# plain top-level comment
+data:
+  run.sh: |
+    #!/bin/bash
+    # this comment is part of the script
+    echo "hello"

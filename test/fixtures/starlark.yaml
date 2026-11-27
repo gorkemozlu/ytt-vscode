@@ -1,0 +1,14 @@
+#@ FEATURES = {
+#@   "a": [1, 2],
+#@   "b": {"c": 3},
+#@ }
+#@ def pick(x):
+#@   if x > 1:
+#@     return x
+#@   end
+#@   return 0
+#@ end
+#@ LIST = [
+#@   "x",
+#@   "y"]
+key: value

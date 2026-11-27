@@ -1,0 +1,15 @@
+#@ load("@ytt:data", "data")
+spec:
+  containers:
+  #@ for c in data.values.containers:
+  - name: #@ c.name
+    image: #@ c.image
+    env:
+    - name: MODE
+      value: production
+  #@ end
+  volumes: []
+items:
+#@ for/end x in data.values.items:
+- name: #@ x
+  enabled: true

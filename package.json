@@ -2,7 +2,7 @@
   "name": "ytt-language-support",
   "displayName": "Carvel YTT Language Support",
   "description": "Language support for Carvel YTT (YAML Templating Tool)",
-  "version": "0.0.3",
+  "version": "0.0.4",
   "publisher": "GorkemOzlu",
   "author": {
     "name": "Gorkem Ozlu"
@@ -21,8 +21,8 @@
   },
   "categories": [
     "Programming Languages",
-    "Formatters",
-    "Linters"
+    "Linters",
+    "Snippets"
   ],
   "keywords": [
     "ytt",
@@ -61,7 +61,8 @@
         "scopeName": "ytt.injection",
         "path": "./syntaxes/ytt.injection.tmLanguage.json",
         "injectTo": [
-          "source.yaml"
+          "source.yaml",
+          "source.ytt"
         ]
       }
     ],
@@ -93,7 +94,7 @@
         "yttLanguageSupport.comments.warnOnPlainYamlComments": {
           "type": "boolean",
           "default": true,
-          "description": "Warn when plain YAML comments (# ...) are used inside YTT-aware documents."
+          "description": "Show a hint when plain YAML comments (# ...) are used in ytt templates. Comments inside block scalars (key: |) are ignored."
         },
         "yttLanguageSupport.validation.mode": {
           "type": "string",
@@ -102,33 +103,85 @@
             "manual",
             "onSave"
           ],
+          "enumDescriptions": [
+            "Never run ytt, not even from the command.",
+            "Run ytt only from the \"YTT: Validate Current File\" command.",
+            "Also run ytt every time a ytt template is saved."
+          ],
           "default": "manual",
-          "description": "Controls when the extension runs the ytt CLI validation command."
+          "scope": "resource",
+          "description": "Controls when the extension runs the ytt CLI."
         },
         "yttLanguageSupport.validation.binaryPath": {
           "type": "string",
           "default": "ytt",
-          "description": "Path to the ytt binary used by the validate command."
+          "scope": "machine",
+          "description": "Path to the ytt binary. Can only be set in user (not workspace) settings."
+        },
+        "yttLanguageSupport.validation.target": {
+          "type": "string",
+          "enum": [
+            "file",
+            "directory"
+          ],
+          "enumDescriptions": [
+            "Validate only the current file (plus additionalFiles).",
+            "Validate the folder that contains the current file (plus additionalFiles)."
+          ],
+          "default": "file",
+          "scope": "resource",
+          "description": "What to pass to ytt with -f when validating."
+        },
+        "yttLanguageSupport.validation.additionalFiles": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "scope": "resource",
+          "markdownDescription": "Extra files or folders passed to ytt with `-f`, for example data values or schema files. Relative paths resolve against the workspace folder. Supports `${workspaceFolder}`, `${fileDirname}` and `${file}`."
+        },
+        "yttLanguageSupport.validation.extraArgs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "scope": "resource",
+          "markdownDescription": "Extra arguments appended to the ytt command line, for example `[\"--data-value\", \"env=dev\"]`."
         }
       }
     }
   },
   "activationEvents": [
-    "onLanguage:ytt",
     "onLanguage:yaml",
-    "onCommand:yttLanguageSupport.previewMarkers",
-    "onCommand:yttLanguageSupport.validateCurrentFile"
+    "onLanguage:ytt"
   ],
   "main": "./extension.js",
   "scripts": {
-    "package": "vsce package",
-    "publish": "vsce publish",
-    "test": "node ./test/runTest.js"
+    "package": "vsce package --no-dependencies",
+    "publish": "vsce publish --no-dependencies",
+    "test": "node ./test/runTest.js",
+    "test:vsix": "node ./test/runTest.js --vsix"
   },
   "devDependencies": {
     "@types/vscode": "^1.96.0",
-    "@vscode/test-electron": "^2.4.1",
-    "mocha": "^11.1.0",
-    "vsce": "^2.15.0"
+    "@vscode/test-electron": "^3.1.0",
+    "@vscode/vsce": "^4.1.1",
+    "mocha": "^12.0.3",
+    "vscode-oniguruma": "^2.0.1",
+    "vscode-textmate": "^9.3.2"
+  },
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "Running the ytt CLI for validation is disabled in untrusted workspaces.",
+      "restrictedConfigurations": [
+        "yttLanguageSupport.validation.mode",
+        "yttLanguageSupport.validation.target",
+        "yttLanguageSupport.validation.additionalFiles",
+        "yttLanguageSupport.validation.extraArgs"
+      ]
+    }
   }
 }

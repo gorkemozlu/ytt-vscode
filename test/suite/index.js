@@ -1,10 +1,14 @@
+'use strict';
+
 const Mocha = require('mocha');
 const path = require('path');
 
 async function run() {
     const mocha = new Mocha({
         ui: 'tdd',
-        color: true
+        color: true,
+        timeout: 60000,
+        grep: process.env.YTT_TEST_GREP || undefined
     });
 
     mocha.addFile(path.resolve(__dirname, 'extension.test.js'));

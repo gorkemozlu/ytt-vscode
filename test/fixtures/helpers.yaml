@@ -1,0 +1,13 @@
+#@ load("@ytt:data", "data")
+---
+#@ def labels():
+app: web
+#@ end
+#@ def name(x):
+#@   return x + "-svc"
+#@ end
+#@ prefix = name("demo")
+#@ for i in range(2):
+---
+kind: ConfigMap
+#@ end
